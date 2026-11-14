@@ -74,8 +74,7 @@ def pick_store_by_hints(session, hints):
 def get_calendar_items(start_date, end_date):
     start_dt = dt.datetime.combine(start_date, dt.time(0, 0, 0))
     end_dt = dt.datetime.combine(end_date, dt.time(23, 59, 59))
-
-    app = win32.gencache.EnsureDispatch("Outlook.Application")
+    app = win32.dynamic.Dispatch("Outlook.Application")
     session = app.GetNamespace("MAPI")
     session.Logon(PROFILE_NAME or "", "", False, False)
 
