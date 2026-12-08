@@ -67,22 +67,13 @@ def list_images(folder: Path):
         files.extend(folder.glob(pat))
     return sorted(files)
 
-def split_genres(x) -> list[str]:
-    """ジャンルセル '鍋, 肉' -> ['鍋','肉']（区切りゆれ吸収）"""
-    if is_blank(x):
-        return []
-    s = str(x).strip().replace("、", ",")
-    parts = [p.strip() for p in s.split(",") if p.strip()]
-    return parts
-
-
 # =========================
 # Excel 書き戻し（ジャンル/評価）
 # =========================
-def save_genre_rating_to_excel(recipe_id: str, genres: list[str], rating: str) -> None:
+def save_genre_rating_to_excel(recipe_id: str, genre1: str, genre2: str, rating: str) -> None:
     """
     Recipesシートの該当RecipeID行の
-      ジャンル列（上書き）
+      ジャンル1・ジャンル2列（上書き）
       評価列（上書き：空もOK）
     を保存する
     """
@@ -90,13 +81,14 @@ def save_genre_rating_to_excel(recipe_id: str, genres: list[str], rating: str) -
     ws = wb[SHEET_NAME]
 
     header = [c.value for c in ws[1]]
-    for col in ["RecipeID", "ジャンル", "評価"]:
+    for col in ["RecipeID", "ジャンル1", "ジャンル2", "評価"]:
         if col not in header:
             wb.close()
             raise ValueError(f"Excelに '{col}' 列が見つかりません（ヘッダー名を確認）")
 
     col_id = header.index("RecipeID") + 1
-    col_genre = header.index("ジャンル") + 1
+    col_genre1 = header.index("ジャンル1") + 1
+    col_genre2 = header.index("ジャンル2") + 1
     col_rate = header.index("評価") + 1
 
     target_row = None
@@ -110,7 +102,8 @@ def save_genre_rating_to_excel(recipe_id: str, genres: list[str], rating: str) -
         wb.close()
         raise ValueError(f"RecipeID {recipe_id} が見つかりません")
 
-    ws.cell(target_row, col_genre).value = ", ".join([g.strip() for g in genres if g.strip()])
+    ws.cell(target_row, col_genre1).value = genre1 or None
+    ws.cell(target_row, col_genre2).value = genre2 or None
     ws.cell(target_row, col_rate).value = (rating or "").strip().upper()
 
     wb.save(DB_PATH)
@@ -121,20 +114,20 @@ def save_genre_rating_to_excel(recipe_id: str, genres: list[str], rating: str) -
 # データ読み込み
 # =========================
 @st.cache_data
-def load_recipes():
+def load_recipes(mtime_ns):
     if not DB_PATH.exists():
         raise FileNotFoundError(f"DBが見つかりません: {DB_PATH}")
 
     df = pd.read_excel(DB_PATH, sheet_name=SHEET_NAME)
 
     # 必須列
-    need = ["RecipeID", "レシピ名", "主材料1", "主材料2", "主材料3"]
+    need = ["RecipeID", "レシピ名", "主材料1", "主材料2", "主材料3", "ジャンル1", "ジャンル2"]
     miss = [c for c in need if c not in df.columns]
     if miss:
         raise ValueError(f"{SHEET_NAME}に必要列がありません: {miss}")
 
     # 任意列（無くても動く）
-    for c in ["評価", "ジャンル", "URL"]:
+    for c in ["評価", "URL"]:
         if c not in df.columns:
             df[c] = ""
 
@@ -144,13 +137,21 @@ def load_recipes():
     return df
 
 
+@st.cache_data
+def load_choices(mtime_ns):
+    choices = pd.read_excel(DB_PATH, sheet_name="選択リスト")
+    return {c: list(dict.fromkeys(v for x in choices[c] if (v := safe_str(x))))
+            for c in ["評価", "ジャンル1", "ジャンル2"]}
+
+
 # =========================
 # フィルター
 # =========================
 def filter_recipes(
     df: pd.DataFrame,
     kw: str,
-    genre_sel: list[str],
+    genre1_sel: list[str],
+    genre2_sel: list[str],
     rating_opt: str,
     mat1: str,
     mat2: str,
@@ -170,17 +171,20 @@ def filter_recipes(
         f &= rr.eq(rating_opt)
 
     # ジャンル（複数選択）
-    if genre_sel:
-        g_lists = df["ジャンル"].map(split_genres)
-        f &= g_lists.apply(lambda gs: any(g in gs for g in genre_sel))
+    for col, selected in [("ジャンル1", genre1_sel), ("ジャンル2", genre2_sel)]:
+        if selected:
+            f &= df[col].map(safe_str).isin(selected)
 
     # レシピ名（部分一致）
     if kw:
         f &= df["レシピ名"].astype(str).map(norm).str.contains(re.escape(norm(kw)), na=False)
 
     # 主材料（2入力＋AND/OR）
-    mat1 = (mat1 or "").strip()
-    mat2 = (mat2 or "").strip()
+    mat1 = safe_str(mat1)
+    mat2 = safe_str(mat2)
+    # 「なし」は材料指定なしとして扱う
+    mat1 = "" if mat1 == "なし" else mat1
+    mat2 = "" if mat2 == "なし" else mat2
     mat_mode = (mat_mode or "AND").strip().upper()
 
     def has_material(term: str) -> pd.Series:
@@ -214,7 +218,8 @@ if "page" not in st.session_state:
 # 検索条件の保持
 st.session_state.setdefault("kw", "")
 st.session_state.setdefault("m", "")
-st.session_state.setdefault("genre_sel", [])
+st.session_state.setdefault("genre1_sel", [])
+st.session_state.setdefault("genre2_sel", [])
 st.session_state.setdefault("rating_opt", "選択しない")
 st.session_state.setdefault("selected_ids", [])
 st.session_state.setdefault("tag_rid", "")
@@ -226,17 +231,25 @@ st.session_state.setdefault("tag_rid", "")
 st.set_page_config(page_title="レシピ検索", layout="wide")
 st.title("レシピ検索（材料表＋調理法）")
 
-df = load_recipes().copy()
+try:
+    mtime = DB_PATH.stat().st_mtime_ns
+    df = load_recipes(mtime).copy()
+    choices = load_choices(mtime)
+except Exception as e:
+    st.error(f"Excelの読み込みに失敗しました: {e}")
+    st.stop()
 
-# ジャンル候補をDBから自動生成
-ALL_GENRES = sorted({g for x in df["ジャンル"] for g in split_genres(x)})
+ALL_GENRES1 = choices["ジャンル1"]
+ALL_GENRES2 = choices["ジャンル2"]
+RATING_OPTIONS = ["選択しない", "全て"] + choices["評価"]
 
 # 共通：検索結果
 def get_res():
     return filter_recipes(
         df,
         st.session_state.kw,
-        st.session_state.genre_sel,
+        st.session_state.genre1_sel,
+        st.session_state.genre2_sel,
         st.session_state.rating_opt,
         st.session_state.get("mat1", ""),
         st.session_state.get("mat2", ""),
@@ -276,30 +289,33 @@ if st.session_state.page == "search":
             index=0 if st.session_state.get("mat_mode", "AND") == "AND" else 1,
         )
 
+    st.caption("※ 主材料は空欄または「なし」で指定なしになります。AND／ORは2つ指定した場合のみ有効です。")
+
     # セッション保存（ページ切替や再描画対策）
     st.session_state.mat1 = mat1
     st.session_state.mat2 = mat2
     st.session_state.mat_mode = mat_mode
 
 
-    genre_sel = st.multiselect(
-        "ジャンル（複数選択可）",
-        options=ALL_GENRES,
-        default=st.session_state.genre_sel,
-    )
+    g1, g2 = st.columns(2)
+    with g1:
+        genre1_sel = st.multiselect("ジャンル1（複数選択可）", ALL_GENRES1,
+            default=[g for g in st.session_state.genre1_sel if g in ALL_GENRES1])
+    with g2:
+        genre2_sel = st.multiselect("ジャンル2（複数選択可）", ALL_GENRES2,
+            default=[g for g in st.session_state.genre2_sel if g in ALL_GENRES2])
 
-    rating_opt = st.selectbox(
-        "評価（作ったレシピ）",
-        ["選択しない", "全て", "A", "B", "C"],
-        index=["選択しない", "全て", "A", "B", "C"].index(st.session_state.rating_opt),
-    )
+    rating_opt = st.selectbox("評価", RATING_OPTIONS,
+        index=RATING_OPTIONS.index(st.session_state.rating_opt)
+        if st.session_state.rating_opt in RATING_OPTIONS else 0)
 
     c1, c2, c3 = st.columns(3)
 
     with c1:
         if st.button("検索する", use_container_width=True):
             st.session_state.kw = kw
-            st.session_state.genre_sel = genre_sel
+            st.session_state.genre1_sel = genre1_sel
+            st.session_state.genre2_sel = genre2_sel
             st.session_state.rating_opt = rating_opt
 
             # ---- 主材料（新方式） ----
@@ -322,7 +338,8 @@ if st.session_state.page == "search":
             st.session_state.mat2 = ""
             st.session_state.mat_mode = "AND"
 
-            st.session_state.genre_sel = []
+            st.session_state.genre1_sel = []
+            st.session_state.genre2_sel = []
             st.session_state.rating_opt = "選択しない"
             st.session_state.selected_ids = []
 
@@ -353,7 +370,7 @@ if st.session_state.page == "select":
             st.rerun()
         st.stop()
 
-    show_cols = ["RecipeID", "レシピ名", "主材料1", "主材料2", "主材料3", "評価", "ジャンル"]
+    show_cols = ["RecipeID", "レシピ名", "主材料1", "主材料2", "主材料3", "評価", "ジャンル1", "ジャンル2"]
     st.dataframe(res[show_cols], hide_index=True, use_container_width=True)
 
     # 複数選択（タブレット安定）
@@ -370,7 +387,7 @@ if st.session_state.page == "select":
     selected = st.multiselect(
         "表示するレシピ（複数選択可）",
         options=options,
-        default=st.session_state.selected_ids,
+        default=[r for r in st.session_state.selected_ids if r in options],
         format_func=lambda x: label_map.get(x, x),
     )
     st.session_state.selected_ids = selected
@@ -400,7 +417,7 @@ if st.session_state.page == "select":
 if st.session_state.page == "view":
     st.subheader("③ レシピ表示")
 
-    res = get_res()
+    res = df
     selected = st.session_state.selected_ids
 
     if not selected:
@@ -434,7 +451,8 @@ if st.session_state.page == "view":
             f"{safe_str(row.get('主材料3',''))}"
         )
         st.write(f"評価: {norm_rating(row.get('評価','')) or '（未入力）'}")
-        st.write(f"ジャンル: {', '.join(split_genres(row.get('ジャンル',''))) or '（未入力）'}")
+        st.write(f"ジャンル1: {safe_str(row.get('ジャンル1')) or '（未入力）'}")
+        st.write(f"ジャンル2: {safe_str(row.get('ジャンル2')) or '（未入力）'}")
 
         # URL（参考）
         url_raw = safe_str(row.get("URL", ""))
@@ -499,36 +517,24 @@ if st.session_state.page == "tag":
     row = hit.iloc[0]
     st.subheader(safe_str(row["レシピ名"]))
 
-    # 現在値
-    current_genres = split_genres(row.get("ジャンル", ""))
-    current_rating = norm_rating(row.get("評価", ""))
+    # 選択リストを使用。既存のリスト外の値は誤消去を防ぐため保持。
+    def edit_choice(col, values):
+        current = safe_str(row.get(col))
+        opts = [""] + values
+        if current not in opts:
+            opts.append(current)
+            st.warning(f"{col} の現在値「{current}」は選択リストにありません。")
+        return st.selectbox(col, opts, index=opts.index(current), key=f"edit_{rid}_{col}")
 
-    # ジャンル選択
-    sel = st.multiselect("ジャンル（複数選択可）", options=ALL_GENRES, default=current_genres)
-
-    # 新ジャンル追加（任意）
-    newg = st.text_input("新しいジャンルを追加（任意）", "")
-    if newg.strip():
-        ng = newg.strip()
-        if ng not in sel:
-            sel = sel + [ng]
-        # その場で候補にも反映（ただし保存はDB側）
-        if ng not in ALL_GENRES:
-            ALL_GENRES.append(ng)
-            ALL_GENRES.sort()
-
-    # 評価（現行どおり：A/B/C/空）
-    rating = st.selectbox(
-        "評価（A/B/C または空）",
-        options=["", "A", "B", "C"],
-        index=["", "A", "B", "C"].index(current_rating) if current_rating in ["A","B","C"] else 0,
-    )
+    genre1 = edit_choice("ジャンル1", ALL_GENRES1)
+    genre2 = edit_choice("ジャンル2", ALL_GENRES2)
+    rating = edit_choice("評価", choices["評価"])
 
     st.caption("※ Excel( recipe_db.xlsx )を開いていると保存に失敗することがあります。保存時は閉じてください。")
 
     if st.button("保存（Excelへ反映）", use_container_width=True):
         try:
-            save_genre_rating_to_excel(rid, sel, rating)
+            save_genre_rating_to_excel(rid, genre1, genre2, rating)
             st.success("保存しました。")
 
             # ---- 追加：入力R番号をクリア ----
