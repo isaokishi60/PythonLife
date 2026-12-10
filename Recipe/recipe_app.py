@@ -1,5 +1,8 @@
 import re
+import unicodedata
 import os
+from io import BytesIO
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -369,6 +372,32 @@ if st.session_state.page == "select":
             st.session_state.page = "search"
             st.rerun()
         st.stop()
+
+    # 検索結果の全項目をExcelに出力（元DBは変更しない）
+    excel_buffer = BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        res.to_excel(writer, sheet_name=SHEET_NAME, index=False)
+        ws = writer.sheets[SHEET_NAME]
+        # 日本語の全角文字も考慮し、検索結果に合わせて列幅を調整
+        for cells in ws.iter_cols():
+            if cells[0].value not in ("ShotsFolder", "レシピ名"):
+                continue
+            width = max(
+                (sum(2 if unicodedata.east_asian_width(ch) in ("F", "W", "A") else 1
+                     for ch in line)
+                 for cell in cells if cell.value is not None
+                 for line in str(cell.value).splitlines()),
+                default=0,
+            )
+            ws.column_dimensions[cells[0].column_letter].width = min(255, max(20, width + 6))
+
+    st.download_button(
+        "検索結果をExcelに出力",
+        data=excel_buffer.getvalue(),
+        file_name=f"レシピ検索結果_{datetime.now():%Y-%m-%d_%H%M%S}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
 
     show_cols = ["RecipeID", "レシピ名", "主材料1", "主材料2", "主材料3", "評価", "ジャンル1", "ジャンル2"]
     st.dataframe(res[show_cols], hide_index=True, use_container_width=True)
